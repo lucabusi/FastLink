@@ -6,7 +6,7 @@
 $ScriptDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogPath       = Join-Path $ScriptDir "FastLink.log"
 $LinksJsonPath = Join-Path $ScriptDir "elenco_link.json"
-$Version	   = "1.3"
+$Version	   = "1.5"
 
 # === Costanti ===
 $LogMaxBytes        = 1MB
@@ -19,6 +19,7 @@ $MutexName          = "Local\FastLinkTraySingleton_fastlink"
 $DefaultDriveLetters = @("D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z")
 
 # === Log di diagnostica con rotazione ===
+# [FIX #1] Definita PRIMA del blocco di rimappatura drive che la utilizza
 function Write-Log {
     param([string]$Message)
 
@@ -160,12 +161,12 @@ function Invoke-ReleaseMutex {
 if (-not (Test-Path $LinksJsonPath)) {
     $sampleObj = [ordered]@{
         VNC = @(
-            @{ Name = '192.168.100.14_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.14 -password vncpassword' },
-            @{ Name = '192.168.100.42_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.42 -password vncpassword' },
-            @{ Name = '192.168.100.38_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.38 -password vncpassword' }
+            @{ Name = 'TH_192.168.100.14_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.14 -password gima' },
+            @{ Name = 'TC_192.168.100.42_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.42 -password gima' },
+            @{ Name = 'TW_192.168.100.38_HMI'; RunPrg = 'C:\\Program Files\\uvnc bvba\\UltraVNC\\vncviewer.exe -connect 192.168.100.38 -password gima' }
         )
         RETE = @(
-            @{ Name = 'Documentation'; Path = '\\\\server\\subfolder1\\Doc'  },
+            @{ Name = 'SW Unico'; Path = '\\\\IMA5SP24\\Ima-Industries\\GimaTT\\GimaTT UTE\\Riservata_Ute\\UteNew\\_LINEE\\SW_UNICO'  },
             @{ Name = 'Documenti Team';     Path = '\\\\srv-files\\team'   }
         )
         VARIE = @(
@@ -633,6 +634,44 @@ $refreshItemSys.Add_Click({
     }
 })
 $contextSystem.Items.Add($refreshItemSys) | Out-Null
+
+# Voce "Modifica elenco link": apre elenco_link.json con l'editor associato di default.
+# Start-Process sul file usa l'associazione utente di Windows (Notepad, Notepad++, VS Code, ecc.).
+# Se l'associazione non e' configurata o fallisce, fallback automatico su notepad.exe.
+$editLinksItemSys = New-Object System.Windows.Forms.ToolStripMenuItem
+$editLinksItemSys.Text = "Modifica elenco link"
+$editLinksItemSys.Add_Click({
+    try {
+        Write-Log "Apertura $LinksJsonPath con editor di testo di default"
+        if (-not (Test-Path $LinksJsonPath)) {
+            Write-Log "File JSON non trovato: $LinksJsonPath"
+            [System.Windows.Forms.MessageBox]::Show(
+                "File non trovato:`n$LinksJsonPath",
+                "FastLink - Errore",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning
+            ) | Out-Null
+            return
+        }
+        try {
+            # Apre con il programma associato all'estensione .json nel sistema
+            Start-Process -FilePath $LinksJsonPath -ErrorAction Stop
+        } catch {
+            # Fallback: nessuna associazione valida -> notepad.exe (sempre presente)
+            Write-Log "Associazione default fallita ($($_.Exception.Message)), fallback su notepad.exe"
+            Start-Process -FilePath "notepad.exe" -ArgumentList "`"$LinksJsonPath`""
+        }
+    } catch {
+        Write-Log "Errore Modifica elenco link Click: $($_.Exception.Message)"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Impossibile aprire il file:`n$($_.Exception.Message)",
+            "FastLink - Errore",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+    }
+})
+$contextSystem.Items.Add($editLinksItemSys) | Out-Null
 
 $contextSystem.Items.Add('-') | Out-Null
 
