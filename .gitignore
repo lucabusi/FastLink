@@ -1,0 +1,8 @@
+# IDE
+.vscode/
+old/
+*.code-workspace
+*.log
+*.xml
+.claude/
+*.json
