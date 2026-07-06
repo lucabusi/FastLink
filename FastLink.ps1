@@ -1,4 +1,6 @@
-# FastLink.ps1 - Menu tray con collegamenti (VNC/RETE/VARIE)
+# FastLink.ps1 (VARIANTE ProcessStartInfo) - Menu tray con collegamenti (VNC/RETE/VARIE)
+# In questa variante i target a CONSOLE vengono avviati con ProcessStartInfo
+# (non bloccante); i target GUI restano sull'operatore '&'. Vedi nota [NON-BLOCKING] in coda.
 # Esecuzione consigliata (PowerShell 5.1, STA, finestra nascosta):
 # "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "C:\Scripts\FastLink.ps1"
 
@@ -6,16 +8,16 @@
 $ScriptDir     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogPath       = Join-Path $ScriptDir "FastLink.log"
 $LinksJsonPath = Join-Path $ScriptDir "elenco_link.json"
-$Version	   = "1.5"
+$Version	   = "1.7"
 
 # === Costanti ===
 $LogMaxBytes        = 1MB
 # [FIX F] Cambiato da 'Global\' a 'Local\': il prefisso Global richiede
-# il privilegio "Create global objects" che non sempre è disponibile per
+# il privilegio "Create global objects" che non sempre e disponibile per
 # gli account utente standard avviati dal Task Scheduler. Local\ rende il
-# mutex unico per-sessione/per-utente, che è esattamente lo scope desiderato
+# mutex unico per-sessione/per-utente, che e esattamente lo scope desiderato
 # per un'app tray (vogliamo una sola istanza per utente, non per macchina).
-$MutexName          = "Local\FastLinkTraySingleton_fastlink"
+$MutexName          = "Local\FastLinkTraySingleton_fastlink_psi"
 $DefaultDriveLetters = @("D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z")
 
 # === Log di diagnostica con rotazione ===
@@ -69,11 +71,11 @@ function Write-Log {
     }
 }
 
-# === Ripristino unità di rete non visibili al token del Task Scheduler ===
+# === Ripristino unita di rete non visibili al token del Task Scheduler ===
 # [FIX #1] Spostato DOPO la definizione di Write-Log
 # [FIX G] Usiamo [System.IO.DriveInfo]::GetDrives() invece di Test-Path:
-# Test-Path "G:\" su un drive registrato ma con server irraggiungibile può
-# bloccare l'avvio per 30-60 secondi (timeout SMB). DriveInfo è una chiamata
+# Test-Path "G:\" su un drive registrato ma con server irraggiungibile puo
+# bloccare l'avvio per 30-60 secondi (timeout SMB). DriveInfo e una chiamata
 # locale a Win32 che non fa I/O di rete e ritorna istantaneamente.
 $drivesToCheck = @("G")  # aggiungere altri drive se necessario
 
@@ -138,6 +140,15 @@ try {
 # Flag per evitare il doppio rilascio del mutex
 $global:mutexReleased = $false
 
+# [EXIT-LOG] Causa di uscita dell'applicazione.
+# Viene valorizzata nei vari punti di terminazione (click su Esci, eccezione
+# sul thread UI, eccezione fatale di dominio) e infine loggata nel blocco
+# finally attorno ad Application.Run(). Se a fine vita risulta ancora $null
+# significa che il processo NON e uscito da un percorso previsto dal codice:
+# tipicamente e stato terminato dall'esterno (es. Utilita di pianificazione,
+# arresto sessione, Task Manager) oppure da un crash nativo non gestito.
+$script:exitReason = $null
+
 function Invoke-ReleaseMutex {
     if (-not $global:mutexReleased) {
         # [FIX #4] Rilascia solo se davvero acquisito da questo thread
@@ -153,7 +164,7 @@ function Invoke-ReleaseMutex {
 # [FIX H] Rimosso Register-EngineEvent -SourceIdentifier PowerShell.Exiting:
 # girava in un runspace separato e poteva non avere accesso alla funzione
 # Invoke-ReleaseMutex definita nello scope dello script (pattern fragile).
-# Il cleanup è ora gestito dal blocco finally attorno a Application.Run(),
+# Il cleanup e ora gestito dal blocco finally attorno a Application.Run(),
 # garantito ad ogni uscita normale dell'app.
 
 # === Crea un JSON di esempio se mancante ===
@@ -200,7 +211,7 @@ function Get-Links {
 		$raw = [System.IO.File]::ReadAllText($LinksJsonPath, [System.Text.Encoding]::UTF8)
         $json = $raw | ConvertFrom-Json -ErrorAction Stop
 
-        # Compatibilità con vecchio formato array → sezione RETE
+        # Compatibilita con vecchio formato array → sezione RETE
         if ($json -is [System.Array]) {
             return [pscustomobject]@{ RETE = $json }
         }
@@ -208,7 +219,7 @@ function Get-Links {
         return $json
     }
     catch {
-        # [FIX I] Niente più MessageBox modale qui: l'errore viene mostrato
+        # [FIX I] Niente piu MessageBox modale qui: l'errore viene mostrato
         # nel menu come item disabilitato da Update-Menu. Era problematico
         # mostrare un dialog modale durante la ricostruzione del menu, soprattutto
         # se chiamato dal click "Aggiorna elenco" (UX confusa + stati anomali).
@@ -218,6 +229,89 @@ function Get-Links {
     }
 }
 
+
+# === [NON-BLOCKING] Rileva se un eseguibile PE e' a console (subsystem CUI) ===
+# Legge il campo Subsystem dell'optional header del file PE:
+#   2 = GUI     (IMAGE_SUBSYSTEM_WINDOWS_GUI) -> '&' ritorna subito (non bloccante)
+#   3 = console (IMAGE_SUBSYSTEM_WINDOWS_CUI) -> '&' attende (bloccherebbe la UI)
+# Ritorna $true (console), $false (GUI) oppure $null (non determinabile / non-PE).
+function Test-ConsoleSubsystem {
+    param([string]$ExePath)
+    try {
+        if ([string]::IsNullOrWhiteSpace($ExePath)) { return $null }
+        if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $null }
+        $fs = [System.IO.File]::Open($ExePath, [System.IO.FileMode]::Open,
+                                     [System.IO.FileAccess]::Read,
+                                     [System.IO.FileShare]::ReadWrite)
+        try {
+            if ($fs.Length -lt 64) { return $null }
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Position = 0
+            if ($br.ReadUInt16() -ne 0x5A4D) { return $null }     # firma 'MZ'
+            $fs.Position = 0x3C
+            $peOff = $br.ReadInt32()                               # e_lfanew
+            if ($peOff -le 0 -or ($peOff + 94) -gt $fs.Length) { return $null }
+            $fs.Position = $peOff
+            if ($br.ReadUInt32() -ne 0x00004550) { return $null }  # firma 'PE\0\0'
+            # Subsystem @ optionalHeader+68 = peOff + 4(firma) + 20(COFF header) + 68
+            $fs.Position = $peOff + 92
+            $subsystem = $br.ReadUInt16()
+            return ($subsystem -eq 3)
+        }
+        finally { $fs.Dispose() }
+    }
+    catch {
+        Write-Log "Test-ConsoleSubsystem errore su '$ExePath': $($_.Exception.Message)"
+        return $null
+    }
+}
+
+# === [NON-BLOCKING] Avvia il target scegliendo il metodo adeguato ===
+# - Target a CONSOLE  -> ProcessStartInfo + UseShellExecute (detached, non bloccante)
+# - Target GUI / ignoto -> operatore '&' (fedele negli argomenti, gia' non bloccante per GUI)
+function Start-EntryProcess {
+    param(
+        [string]$Exe,
+        [string]$ArgLine
+    )
+
+    # Estensione del target (senza punto, minuscola)
+    $ext = ''
+    try { $ext = ([System.IO.Path]::GetExtension($Exe)).TrimStart('.').ToLowerInvariant() } catch {}
+
+    # Script/comandi che girano sempre in console (con '&' bloccherebbero la UI)
+    $consoleScriptExts = @('bat','cmd')
+
+    $isConsole = $false
+    if ($ext -eq 'exe' -or $ext -eq 'com') {
+        $sub = Test-ConsoleSubsystem -ExePath $Exe
+        if ($sub -eq $true) { $isConsole = $true }   # $null o GUI -> trattato come non-console
+    }
+    elseif ($consoleScriptExts -contains $ext) {
+        $isConsole = $true
+    }
+
+    if ($isConsole) {
+        # Target a CONSOLE: avvio detached e NON bloccante.
+        Write-Log " Target a console ('$ext') -> ProcessStartInfo (non bloccante)"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName        = $Exe
+        $psi.Arguments       = $ArgLine     # verbatim: nessun re-quoting (come '&')
+        $psi.UseShellExecute = $true        # processo indipendente, Start() ritorna subito
+        try {
+            $wd = Split-Path -LiteralPath $Exe -Parent
+            if ($wd -and (Test-Path -LiteralPath $wd)) { $psi.WorkingDirectory = $wd }
+        } catch {}
+        [System.Diagnostics.Process]::Start($psi) | Out-Null
+    }
+    else {
+        # Target GUI o non determinato: operatore '&'.
+        Write-Log " Target GUI/non-console ('$ext') -> operatore '&'"
+        $argArray = [regex]::Matches($ArgLine, '(?:"[^"]*"|\S+)') |
+                    ForEach-Object { $_.Value -replace '^"|"$', '' }
+        & $Exe @argArray
+    }
+}
 
 # === Esegue la voce (Path o RunPrg) ===
 function Invoke-Entry {
@@ -252,8 +346,8 @@ function Invoke-Entry {
             # Caso A: percorso tra virgolette  →  "C:\Prog Files\app.exe" -arg1 val1
 
             # [FIX #2] Rinominato $args (variabile automatica di PowerShell!) in $argLine
-            # NB: il FIX #3 (sostituzione di '&' con Start-Process) è stato ANNULLATO
-            # perché rompeva l'esecuzione dei programmi. Si torna al metodo originale.
+            # NB: il FIX #3 (sostituzione di '&' con Start-Process) e stato ANNULLATO
+            # perche rompeva l'esecuzione dei programmi. Si torna al metodo originale.
             $exe     = $null
             $argLine = ''
 
@@ -274,12 +368,10 @@ function Invoke-Entry {
 			Write-Log " Ho trovato → Exe='$exe'  Args='$argLine'"
 
             try {
-				Write-Log " Avvio con operatore '&': → Exe='$exe'  Args='$argLine' "
-
-				# Split che rispetta le virgolette
-				$argArray = [regex]::Matches($argLine, '(?:"[^"]*"|\S+)') |
-							ForEach-Object { $_.Value -replace '^"|"$', '' }
-				& $exe @argArray
+				# [NON-BLOCKING] Avvio differenziato per tipo di eseguibile:
+				#   - CONSOLE (PE subsystem=3, oppure .bat/.cmd) -> ProcessStartInfo (non bloccante)
+				#   - GUI o tipo non determinato -> operatore '&' (fedele, gia' non bloccante per GUI)
+				Start-EntryProcess -Exe $exe -ArgLine $argLine
 				}
 
             catch {
@@ -307,7 +399,7 @@ function Invoke-Entry {
     }
 }
 
-# === Mappa un percorso di rete come unità locale ===
+# === Mappa un percorso di rete come unita locale ===
 function Add-MappedDrive {
     param([string]$Path)
 
@@ -329,7 +421,7 @@ function Add-MappedDrive {
 
         # Form di selezione lettera + opzione persistente
         $form             = New-Object System.Windows.Forms.Form
-        $form.Text        = "Mappa come unità"
+        $form.Text        = "Mappa come unita"
         $form.StartPosition = 'CenterScreen'
         $form.Size        = New-Object System.Drawing.Size(340, 200)
         $form.TopMost     = $true
@@ -388,7 +480,7 @@ function Add-MappedDrive {
         $proc = Start-Process cmd.exe "/c $cmd" -WindowStyle Hidden -PassThru
 
         # [FIX B] Verifica che Start-Process abbia restituito un Process valido.
-        # In rari casi (es. cmd.exe non trovato, policy AppLocker) -PassThru può
+        # In rari casi (es. cmd.exe non trovato, policy AppLocker) -PassThru puo
         # restituire $null e $proc.WaitForExit() lancerebbe NullReferenceException.
         if ($null -eq $proc) {
             Write-Log "Start-Process non ha restituito un Process valido per: $cmd"
@@ -401,7 +493,7 @@ function Add-MappedDrive {
             return
         }
 
-        # [FIX #7] WaitForExit con timeout (30s): se lo share è offline o il DC
+        # [FIX #7] WaitForExit con timeout (30s): se lo share e offline o il DC
         # non risponde, prima il thread del message loop restava bloccato per
         # minuti. Ora termina forzatamente il processo dopo il timeout.
         if (-not $proc.WaitForExit(30000)) {
@@ -456,7 +548,7 @@ function New-SectionMenu {
 
     foreach ($l in $SectionEntries) {
 
-        # Controllo esistenza proprietà tramite PSObject (più efficiente di Get-Member in ciclo)
+        # Controllo esistenza proprieta tramite PSObject (piu efficiente di Get-Member in ciclo)
         $propNames = $l.PSObject.Properties.Name
         $hasPath   = ($propNames -contains 'Path')   -and -not [string]::IsNullOrWhiteSpace($l.Path)
         $hasRun    = ($propNames -contains 'RunPrg') -and -not [string]::IsNullOrWhiteSpace($l.RunPrg)
@@ -507,10 +599,10 @@ function New-SectionMenu {
         })
         $submenu.DropDownItems.Add($openItem) | Out-Null
 
-        # Sottovoce "Mappa come unità" solo per la sezione RETE con Path
+        # Sottovoce "Mappa come unita" solo per la sezione RETE con Path
         if ($SectionName -eq "RETE" -and $hasPath) {
             $mapItem      = New-Object System.Windows.Forms.ToolStripMenuItem
-            $mapItem.Text = "Mappa come unità..."
+            $mapItem.Text = "Mappa come unita..."
             $mapItem.Tag  = [string]$l.Path
             # [FIX #6]
             $mapItem.Add_Click({
@@ -539,7 +631,7 @@ function Update-Menu {
         # Items.Clear() rimuove solo i riferimenti dalla collezione ma NON dispone
         # gli oggetti: i menu item vecchi mantengono event handler agganciati,
         # Tag con riferimenti e handle GDI. Senza questo, ogni "Aggiorna elenco"
-        # accumula risorse — leak misurabile su una sessione lunga.
+        # accumula risorse - leak misurabile su una sessione lunga.
         # NB: il dispose di un ToolStripMenuItem padre dispone anche i suoi
         # DropDownItems, quindi non serve discendere ricorsivamente.
         # @($context.Items) crea uno snapshot per evitare modifiche concorrenti.
@@ -592,13 +684,48 @@ function Update-Menu {
 # === UI Tray ===
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+# [FIX #1] Gestori globali delle eccezioni.
+# Tutti gli event handler scritti nello script sono gia protetti da try/catch
+# (FIX #6), ma esistono percorsi che girano sul message loop FUORI dai nostri
+# try/catch e che, se lanciano un'eccezione, terminano il processo in modo
+# silenzioso (l'app "sparisce" dopo ore di attivita). Esempi:
+#   - la Invoke() via reflection di ShowContextMenu;
+#   - la ri-creazione automatica dell'icona quando Explorer.exe si riavvia
+#     (messaggio interno TaskbarCreated gestito da NotifyIcon);
+#   - callback interni di rendering di menu/balloon.
+# Con CatchException + ThreadException l'eccezione sul thread UI viene loggata
+# e l'app CONTINUA a girare invece di morire. AppDomain.UnhandledException
+# cattura invece gli errori fatali non recuperabili (li logghiamo prima che il
+# processo termini, cosi la causa resta tracciata).
+try {
+    [System.Windows.Forms.Application]::SetUnhandledExceptionMode(
+        [System.Windows.Forms.UnhandledExceptionMode]::CatchException)
+
+    [System.Windows.Forms.Application]::add_ThreadException({
+        param($s, $e)
+        try { Write-Log "ThreadException (UI, recuperata): $($e.Exception)" } catch {}
+    })
+
+    [System.AppDomain]::CurrentDomain.add_UnhandledException({
+        param($s, $e)
+        try {
+            $ex = $e.ExceptionObject
+            $script:exitReason = "Eccezione fatale non gestita (AppDomain): $ex"
+            Write-Log "UnhandledException (FATALE, IsTerminating=$($e.IsTerminating)): $ex"
+        } catch {}
+    })
+}
+catch {
+    Write-Log "Impossibile registrare i gestori globali delle eccezioni: $($_.Exception.Message)"
+}
+
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $icoPath = Join-Path $ScriptDir "fastlink.ico"
 
 # [FIX M] Salviamo l'Icon in una variabile dedicata per poterla disporre
 # esplicitamente a fine vita. NotifyIcon.Dispose() NON dispone l'Icon
-# associata: senza dispose esplicito, l'handle GDI resta finché il processo
-# termina. Per un'app long-running è prassi corretta liberarla.
+# associata: senza dispose esplicito, l'handle GDI resta finche il processo
+# termina. Per un'app long-running e prassi corretta liberarla.
 # (Le SystemIcons sono shared/static e non vanno disposte.)
 $script:loadedIcon = $null
 
@@ -611,7 +738,7 @@ if (Test-Path $icoPath) {
 
 #$notifyIcon.Icon = [System.Drawing.SystemIcons]::information
 # [FIX K] Mostra la versione nel tooltip del tray (utile per sapere a colpo
-# d'occhio quale build sta girando). Il limite del Text è 63 caratteri.
+# d'occhio quale build sta girando). Il limite del Text e 63 caratteri.
 $notifyIcon.Text = "FastLink v$Version - Link rapidi"
 $notifyIcon.Visible = $true
 
@@ -680,6 +807,8 @@ $exitItemSys.Text = "Esci"
 # [FIX #6]
 $exitItemSys.Add_Click({
     try {
+        # [EXIT-LOG] Uscita volontaria dell'utente.
+        $script:exitReason = "Click su 'Esci' (uscita volontaria dell'utente)"
         Write-Log "Uscita"
         $notifyIcon.Visible = $false
         $notifyIcon.Dispose()
@@ -692,7 +821,7 @@ $exitItemSys.Add_Click({
 $contextSystem.Items.Add($exitItemSys) | Out-Null
 
 # [FIX #5] Reflection del metodo NonPublic 'ShowContextMenu' con fallback.
-# Se l'API interna non è disponibile (cambio di runtime, aggiornamento .NET)
+# Se l'API interna non e disponibile (cambio di runtime, aggiornamento .NET)
 # GetMethod restituisce $null e Invoke() lancia NullReferenceException
 # nell'event handler MouseDown, uccidendo il message loop.
 $showContextMenu = [System.Windows.Forms.NotifyIcon].GetMethod(
@@ -700,24 +829,48 @@ $showContextMenu = [System.Windows.Forms.NotifyIcon].GetMethod(
     [System.Reflection.BindingFlags]'NonPublic,Instance'
 )
 
+# [FIX #3] Guardia anti-rientranza per il menu del tasto sinistro.
+# Evita che click ravvicinati aprano/sovrappongano piu volte il menu.
+$script:menuShowing = $false
+
+# [FIX #3] Ripristino della ContextMenuStrip UNIFICATO sull'evento Closed.
+# Prima la ContextMenuStrip veniva riportata a $contextSystem nella riga
+# SUBITO DOPO l'apertura del menu del tasto sinistro. Questo e corretto solo
+# nel percorso con reflection (ShowContextMenu e BLOCCANTE: ritorna a menu gia
+# chiuso), ma e SBAGLIATO nel fallback $context.Show() che NON e bloccante:
+# la riga di ripristino girava mentre il menu era ancora aperto, lasciando uno
+# stato incoerente. Registrando il ripristino sull'evento Closed (che scatta
+# alla chiusura in ENTRAMBI i percorsi) lo stato resta sempre coerente.
+$context.add_Closed({
+    param($s, $e)
+    try { $notifyIcon.ContextMenuStrip = $contextSystem } catch {}
+    $script:menuShowing = $false
+})
+
 $notifyIcon.add_MouseDown({
     param($sender, $e)
     # [FIX #6] try/catch anche qui
     try {
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+            # [FIX #3] Niente apertura se il menu e gia in mostra (anti-rientranza)
+            if ($script:menuShowing) { return }
+            $script:menuShowing = $true
             $notifyIcon.ContextMenuStrip = $context
 
-            # [FIX #5] Fallback se la reflection non è disponibile
+            # [FIX #5] Fallback se la reflection non e disponibile.
+            # [FIX #3] In entrambi i percorsi il ripristino di $contextSystem e
+            # demandato all'handler Closed registrato sopra, cosi funziona sia
+            # con ShowContextMenu (bloccante) sia con .Show() (non bloccante).
             if ($null -ne $showContextMenu) {
                 $showContextMenu.Invoke($notifyIcon, $null)
             } else {
                 # Fallback pubblico: mostra il menu alla posizione del cursore
                 $context.Show([System.Windows.Forms.Cursor]::Position)
             }
-
-            $notifyIcon.ContextMenuStrip = $contextSystem
         }
     } catch {
+        # [FIX #3] In caso di errore libera la guardia per non bloccare il menu
+        $script:menuShowing = $false
         Write-Log "Errore MouseDown: $($_.Exception.Message)"
     }
 })
@@ -741,8 +894,26 @@ catch {
 try {
     [System.Windows.Forms.Application]::Run()
 }
+catch {
+    # [EXIT-LOG] Eccezione che ha fatto terminare il message loop.
+    $script:exitReason = "Eccezione che ha terminato Application.Run(): $($_.Exception.Message)"
+    Write-Log "ECCEZIONE su Application.Run(): $($_.Exception)"
+}
 finally {
     Write-Log "Cleanup finale (uscita da Application.Run)"
+
+    # [EXIT-LOG] Registra la CAUSA dell'uscita.
+    # Se $script:exitReason e ancora $null nessun percorso di terminazione
+    # previsto dal codice (click su Esci / eccezione UI / eccezione fatale)
+    # e stato attraversato: il processo e quasi certamente stato terminato
+    # DALL'ESTERNO - tipicamente l'Utilita di pianificazione (limite di durata
+    # dell'attivita, condizioni di alimentazione/inattivita), la chiusura
+    # della sessione utente, oppure un kill da Task Manager.
+    if ([string]::IsNullOrEmpty($script:exitReason)) {
+        $script:exitReason = "SCONOSCIUTA - nessun percorso di uscita interno attraversato (probabile terminazione esterna: Utilita di pianificazione / fine sessione / kill, oppure crash nativo non gestito)"
+    }
+    Write-Log "Causa di uscita: $script:exitReason"
+
     try {
         if ($notifyIcon) {
             $notifyIcon.Visible = $false
@@ -758,3 +929,23 @@ finally {
     Invoke-ReleaseMutex
     Write-Log "===== FastLink terminato ====="
 }
+
+# =====================================================================
+# [NON-BLOCKING] Esecuzione non bloccante dei target a console (ATTIVA)
+# =====================================================================
+# Questa variante avvia i programmi tramite Start-EntryProcess, che sceglie
+# il metodo in base al tipo di eseguibile:
+#   - Target a CONSOLE: eseguibile PE con Subsystem=3 (rilevato leggendo
+#     l'header PE) oppure script .bat/.cmd. Avviati con
+#     [System.Diagnostics.Process]::Start + ProcessStartInfo e
+#     UseShellExecute=$true: il processo parte detached e Start() ritorna
+#     subito, quindi il message loop della tray NON si blocca. Gli argomenti
+#     ($ArgLine) sono passati VERBATIM, senza il re-quoting di Start-Process.
+#   - Target GUI o non determinato: operatore '&', fedele negli argomenti e
+#     gia' non bloccante per i programmi GUI (es. vncviewer).
+#
+# Per estendere le estensioni trattate come 'console' modificare
+# $consoleScriptExts in Start-EntryProcess. La rilevazione PE vale solo per
+# .exe/.com; per .ps1/.vbs/.py/.jar si resta sull'operatore '&' perche'
+# l'associazione ShellExecute di questi tipi puo' essere imprevedibile
+# (es. .ps1 spesso associato all'editor anziche' all'esecuzione).
