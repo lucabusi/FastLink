@@ -8,3 +8,5 @@ old/
 *.json
 *.bat
 claude.md
+*.7z
+*.zip
